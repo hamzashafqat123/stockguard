@@ -72,7 +72,7 @@ function measure(ConnectionInterface $db, string $what, int $processes, int $sku
 }
 
 /** @param  non-empty-list<array{perSecond: float, p50: float, p99: float, attempts: float}>  $rounds */
-function report(string $label, int $processes, array $rounds): void
+function printRow(string $label, int $processes, array $rounds): void
 {
     usort($rounds, fn (array $a, array $b): int => $a['perSecond'] <=> $b['perSecond']);
     $median = $rounds[intdiv(count($rounds), 2)];
@@ -103,7 +103,7 @@ try {
             }
         }
         foreach ($results as $strategy => $rounds) {
-            report($strategy.', one SKU', $processes, $rounds);
+            printRow($strategy.', one SKU', $processes, $rounds);
         }
     }
     foreach ([1 => [1, 4, 12], SKUS => [4, 12]] as $skus => $levels) {
@@ -112,7 +112,7 @@ try {
             for ($round = 0; $round < ROUNDS; $round++) {
                 $rounds[] = measure($db, 'service', $processes, $skus);
             }
-            report("StockGuard, {$skus} SKU".($skus > 1 ? 's' : ''), $processes, $rounds);
+            printRow("StockGuard, {$skus} SKU".($skus > 1 ? 's' : ''), $processes, $rounds);
         }
     }
 
