@@ -1,0 +1,106 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -h 127.0.0.1 -U postgres"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: "8.3"
+          extensions: curl, mbstring, pdo_pgsql
+          coverage: none
+
+      - name: Install dependencies
+        run: composer install --no-interaction --no-progress --prefer-dist
+
+      - name: Lint (Laravel Pint)
+        run: composer lint
+
+      - name: Static analysis (PHPStan)
+        run: composer analyse
+
+      - name: Tests against PostgreSQL 16
+        run: composer test
+        env:
+          STOCKGUARD_TEST_DB_URL: postgresql://postgres:postgres@127.0.0.1:5432/postgres
+
+  docker:
+    runs-on: ubuntu-latest
+    needs: test
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start PostgreSQL, the API and the sweeper
+        run: docker compose up --build --detach --wait --wait-timeout 240
+
+      - name: The API keeps its promises
+        run: bash scripts/smoke.sh
+
+      - name: The demo's guarded sale promises exactly 12 lamps
+        run: |
+          sale=$(curl -fsS --max-time 120 -X POST http://127.0.0.1:8305/demo/guarded/rush)
+          test "$(jq '[.buyers[] | select(.got)] | length' <<< "$sale")" = 12
+
+      - name: PostgreSQL is killed while 1500 requests come in, and all are sent again
+        run: |
+          api=http://127.0.0.1:8305/api
+          send() {
+            seq 1500 | xargs -P 20 -I{} curl -sS --max-time 60 -o /dev/null -w '%{http_code}\n' "$api/reservations" \
+              -H 'Content-Type: application/json' -H 'Idempotency-Key: crash-{}' -d '{"lines": [{"sku": "crash", "quantity": 1}]}'
+          }
+          curl -fsS "$api/skus" -H 'Content-Type: application/json' -d '{"code": "crash", "name": "Crash test", "on_hand": 5000}'
+          send > first.txt || true &
+          # Wait until some have been stored, so that the kill comes in the middle.
+          until [ "$(curl -fsS "$api/skus/crash" | jq .reserved)" -ge 5 ]; do sleep 0.1; done
+          docker compose kill db
+          docker compose up --detach --no-recreate --wait --wait-timeout 180
+          wait
+          sort first.txt | uniq -c
+          grep -qv 201 first.txt # or the kill came too late to prove anything
+          send | sort | uniq -c | tee second.txt
+          grep -qE '^ *1500 201$' second.txt
+          test "$(curl -fsS "$api/skus/crash" | jq .reserved)" = 1500
+          test "$(curl -fsS "$api/audit" | jq .balanced)" = true
+
+      - name: A sweeper that was killed catches up
+        run: |
+          api=http://127.0.0.1:8305/api
+          docker compose kill sweeper
+          curl -fsS "$api/skus" -H 'Content-Type: application/json' -d '{"code": "late", "name": "Late", "on_hand": 5}'
+          curl -fsS "$api/reservations" -H 'Content-Type: application/json' -H 'Idempotency-Key: late' -d '{"lines": [{"sku": "late", "quantity": 5}], "hold_seconds": 1}'
+          sleep 5
+          test "$(curl -fsS "$api/skus/late" | jq .reserved)" = 5
+          docker compose up --detach --no-recreate --wait --wait-timeout 180
+          for _ in $(seq 60); do
+            if [ "$(curl -fsS "$api/skus/late" | jq .reserved)" = 0 ]; then exit 0; fi
+            sleep 1
+          done
+          exit 1
+
+      - name: Logs
+        if: always()
+        run: docker compose logs --tail 60

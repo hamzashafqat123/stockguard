@@ -1,0 +1,12 @@
+.git
+.github
+.postgres
+.phpunit.cache
+.env
+vendor
+bench
+docs
+tests
+bootstrap/cache/*.php
+storage/logs/*.log
+storage/framework/views/*.php
